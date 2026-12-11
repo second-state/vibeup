@@ -392,7 +392,7 @@ pub fn build_rows(kind: DeviceKind, cfg: &Value) -> Vec<DevRow> {
 
     rows.push(DevRow::edit(
         "asr",
-        "uri",
+        "url",
         Field::AsrUri,
         asr_cfg(cfg, "uri"),
     ));

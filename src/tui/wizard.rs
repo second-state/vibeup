@@ -595,11 +595,11 @@ fn asr_empty(st: &WizardState) -> bool {
         .unwrap_or(true)
 }
 
-/// 键盘 + asr 为空 → Done 之后还要补一段输入法/ASR 设置。
-/// 只在写完 server-url 的落点前调用(正常向导和自动补配会话共用;
-/// Done 页见 asr_pending 就跳 InputMethod,设完经 input_next 回 Done)。
+/// asr 为空 → Done 之后还要补一段 whisper ASR 设置(键盘和手表都支持
+/// asr_config)。只在写完 server-url 的落点前调用(正常向导和自动补配
+/// 会话共用;Done 页见 asr_pending 就跳 AsrApi,设完经 input_next 回 Done)。
 fn mark_asr_pending(st: &mut WizardState) {
-    if st.device == DeviceKind::VibeKeys && asr_empty(st) {
+    if asr_empty(st) {
         st.asr_pending = true;
     }
 }
@@ -953,8 +953,10 @@ pub fn wizard_key(
                     });
                     // 补配会话(server-url 之后的那次)只补 asr_config,
                     // prefer_builtin_asr 保持设备原值;完整向导的 whisper
-                    // 分支才置 on。
-                    let res = if st.auto_session {
+                    // 分支才置 on。prefer_builtin_asr 是键盘独有字段,手表
+                    // 永远不写。
+                    let write_prefer = !st.auto_session && st.device == DeviceKind::VibeKeys;
+                    let res = if !write_prefer {
                         wiz_write_field(st, rt, "asr_config", asr)
                     } else {
                         wiz_write_field(st, rt, "asr_config", asr).and_then(|()| {
@@ -964,7 +966,7 @@ pub fn wizard_key(
                     match res {
                         Ok(()) => {
                             st.log_line(format!("asr_config = {url}"), true);
-                            if !st.auto_session {
+                            if write_prefer {
                                 st.log_line("prefer_builtin_asr = on", true);
                             }
                             st.choice = 0;
@@ -2151,5 +2153,101 @@ mod tests {
             broker_with_host("mqtt://127.0.0.1:1883", "192.168.1.250"),
             "mqtt://192.168.1.250:1883"
         );
+    }
+
+    /// demo 状态 + 指定设备与假配置(apply_broker 在 demo 下不碰真机文件)。
+    fn demo_wizard(kind: DeviceKind, cfg: serde_json::Value) -> (WizardState, WizardRuntime) {
+        let mut st = WizardState::new(true, false);
+        st.device = kind;
+        st.config = Some(cfg.clone());
+        let rt = WizardRuntime {
+            mock: cfg,
+            ..WizardRuntime::default()
+        };
+        (st, rt)
+    }
+
+    fn press(st: &mut WizardState, rt: &mut WizardRuntime, code: KeyCode) {
+        let key = KeyEvent::new(code, KeyModifiers::NONE);
+        wizard_key(st, rt, &key, &std::env::temp_dir());
+    }
+
+    #[test]
+    fn asr_follow_up_flagged_for_any_device_with_empty_asr() {
+        for kind in [DeviceKind::VibeKeys, DeviceKind::Watch] {
+            let (mut st, mut rt) = demo_wizard(kind, demo::bare_config(kind));
+            apply_broker(
+                &mut st,
+                &mut rt,
+                "mqtt://192.168.1.2:1883".into(),
+                "mqtt://127.0.0.1:1883",
+            );
+            assert_eq!(st.step, Step::Done, "{kind:?}");
+            assert!(
+                st.asr_pending,
+                "{kind:?}: empty asr should queue the follow-up"
+            );
+        }
+    }
+
+    #[test]
+    fn asr_follow_up_skipped_when_already_configured() {
+        for kind in [DeviceKind::VibeKeys, DeviceKind::Watch] {
+            let (mut st, mut rt) = demo_wizard(kind, demo::sample_config(kind));
+            apply_broker(
+                &mut st,
+                &mut rt,
+                "mqtt://192.168.1.2:1883".into(),
+                "mqtt://127.0.0.1:1883",
+            );
+            assert_eq!(st.step, Step::Done, "{kind:?}");
+            assert!(
+                !st.asr_pending,
+                "{kind:?}: configured asr must not be asked again"
+            );
+        }
+    }
+
+    #[test]
+    fn watch_asr_follow_up_writes_asr_config_only() {
+        let (mut st, mut rt) = demo_wizard(DeviceKind::Watch, demo::bare_config(DeviceKind::Watch));
+        apply_broker(
+            &mut st,
+            &mut rt,
+            "mqtt://192.168.1.2:1883".into(),
+            "mqtt://127.0.0.1:1883",
+        );
+        assert!(st.watch_done);
+
+        // Done → Enter 进 whisper 表单。
+        press(&mut st, &mut rt, KeyCode::Enter);
+        assert_eq!(st.step, Step::AsrApi);
+        assert!(st.auto_session);
+
+        st.input = Input::with_str("https://asr.example/v1/audio/transcriptions");
+        st.input2 = Input::with_str("sk-test");
+        st.input3 = Input::with_str("whisper-1");
+        st.field_idx = 2;
+        press(&mut st, &mut rt, KeyCode::Enter);
+
+        assert_eq!(st.err, None);
+        assert_eq!(st.step, Step::Done);
+        assert!(!st.asr_pending, "follow-up runs only once");
+        let asr = &rt.mock["asr_config"];
+        assert_eq!(asr["platform"], "whisper");
+        assert_eq!(asr["uri"], "https://asr.example/v1/audio/transcriptions");
+        assert_eq!(asr["api_key"], "sk-test");
+        assert_eq!(asr["model"], "whisper-1");
+        // 键盘独有字段不能写到手表上。
+        assert!(rt.mock.get("prefer_builtin_asr").is_none());
+        assert!(
+            st.log
+                .iter()
+                .all(|(l, _)| !l.contains("prefer_builtin_asr"))
+        );
+
+        // 再 Enter → 结束语,不再回 whisper。
+        press(&mut st, &mut rt, KeyCode::Enter);
+        assert_eq!(st.step, Step::Farewell);
     }
 }

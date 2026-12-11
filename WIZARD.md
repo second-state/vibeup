@@ -52,12 +52,22 @@ touching anything — useful for showing the user what will happen.
 
 ```
 Which device? ── VibeKeys keyboard ──► wifi → input method → vibekeys+plugins → vibetty/broker
-              └── VibeWatch watch ───► wifi → ensure vibetty ───────► vibetty/broker
+              └── VibeWatch watch ───► wifi → ensure vibetty ───────► vibetty/broker → ASR (if empty)
 ```
 
 Ask the user, then follow the matching branch. Every step is optional and
 skippable; anything already configured is preserved (wifi entries append,
 not replace).
+
+After the broker step, if the device's `asr_config` is still empty (either
+device), the wizard offers the whisper ASR form once. For the watch, ask for
+the endpoint URL, API key and (optional) model, then:
+
+```sh
+vibeup config asr watch --uri <url> --api-key <key> [--model <name>]
+```
+
+(no `prefer-asr` on the watch — that setting is keyboard-only).
 
 ### 1. WiFi (both devices, skippable)
 
