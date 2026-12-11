@@ -902,12 +902,14 @@
 
         function modsOfEvent(e) {
             const mods = [];
-            if (e.ctrlKey) mods.push('Ctrl');
-            if (e.altKey) mods.push('Alt');
-            if (e.metaKey) mods.push('Meta'); // win/cmd 映射到语法里的 meta
-            if (e.shiftKey) mods.push('Shift');
+            // 左右可区分:右侧键用语法里的 r* 修饰键(parse_key_binding 校验,
+            // 固件键名表 RCTRL/RALT/RSHIFT/RMETA 支持)
+            if (e.ctrlKey) mods.push(e.code === 'ControlRight' ? 'RCtrl' : 'Ctrl');
+            if (e.altKey) mods.push(e.code === 'AltRight' ? 'RAlt' : 'Alt');
+            if (e.metaKey) mods.push(e.code === 'MetaRight' ? 'RMeta' : 'Meta');
+            if (e.shiftKey) mods.push(e.code === 'ShiftRight' ? 'RShift' : 'Shift');
             // 个别平台 Super 的 keydown 不置 metaKey,按 key 名兜底
-            if (e.key === 'Meta' && !mods.includes('Meta')) mods.push('Meta');
+            if (e.key === 'Meta' && !mods.includes('Meta') && !mods.includes('RMeta')) mods.push('Meta');
             return mods;
         }
 
