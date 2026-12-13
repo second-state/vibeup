@@ -167,8 +167,13 @@ async fn collect_scan(
     kind: DeviceKind,
     stop_at_first: bool,
 ) -> Result<(Vec<FoundDevice>, Vec<String>)> {
-    let mut filter = ScanFilter::default();
-    filter.services.push(SERVICE_ID);
+    // 系统层不带 service-UUID 过滤:WinRT 的 BluetoothLEAdvertisementFilter
+    // 只放行「当前这包恰好含该 UUID」的广播,设备交替广播包会被整包丢弃,
+    // peripheral 对象都可能不创建,累积列表也就无从谈起。去掉后所有包都
+    // 送达,服务列表(btleplug 逐包 union)很快收齐,下面的 contains 判断
+    // 就可靠了——它仍然保留:比名字更强的甄别(撞名/邻居家的同名设备不会
+    // 误报进 found)。
+    let filter = ScanFilter::default();
     let mut seen: Vec<String> = Vec::new();
     let mut found: Vec<FoundDevice> = Vec::new();
     adapter.start_scan(filter.clone()).await?;
@@ -199,7 +204,8 @@ async fn collect_scan(
                 if !found.iter().any(|f| f.id == id) {
                     found.push(FoundDevice { name, id });
                 }
-            } else if !name.is_empty() && !seen.contains(&name) {
+            } else if !name.is_empty() && !seen.contains(&name) && seen.len() < 8 {
+                // 上限防"周边设备全列进报错"
                 seen.push(name);
             }
         }
@@ -242,6 +248,23 @@ async fn find_peripheral(adapter: &Adapter, id: &str) -> Result<Peripheral> {
     bail!("device {id} disappeared right after the scan")
 }
 
+/// 连接带重试:Windows/WinRT 在设备刚断开的几秒内恢复可连、扫描刚停的瞬间,
+/// ConnectAsync 都会间歇性失败——两次退避重试基本能吃掉这类抖动。
+/// 已连接时 btleplug 的 connect() 幂等返回 Ok,不会误重试。
+async fn connect_retry(p: &Peripheral) -> Result<()> {
+    let mut last = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        match p.connect().await {
+            Ok(()) => return Ok(()),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(anyhow!(last.expect("3 attempts, at least one error")))
+}
+
 /// 按广播名前缀挑第一台(旧行为,CLI 直连)。
 async fn scan_and_find(adapter: &Adapter, kind: DeviceKind) -> Result<Peripheral> {
     let (found, seen) = collect_scan(adapter, kind, true).await?;
@@ -252,10 +275,9 @@ async fn scan_and_find(adapter: &Adapter, kind: DeviceKind) -> Result<Peripheral
 }
 
 /// 重扫并精确定位之前选中的那台。和 `collect_scan` 同一套活性判断:
-/// 已连接或 rssi 有值才算,缓存幽灵不算。
+/// 已连接或 rssi 有值才算,缓存幽灵不算。不带 service 过滤(同 collect_scan)。
 async fn scan_pick_id(adapter: &Adapter, kind: DeviceKind, id: &str) -> Result<Peripheral> {
-    let mut filter = ScanFilter::default();
-    filter.services.push(SERVICE_ID);
+    let filter = ScanFilter::default();
     adapter.start_scan(filter.clone()).await?;
     for _ in 0..20 {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -301,7 +323,7 @@ where
             Some(id) => scan_pick_id(&adapter, kind, id).await?,
             None => scan_and_find(&adapter, kind).await?,
         };
-        p.connect().await?;
+        connect_retry(&p).await?;
         p.discover_services().await?;
         let res = f(p.clone()).await;
         // 断开失败不影响结果;不 await 它(连接马上随进程结束被回收)。
@@ -530,7 +552,7 @@ async fn session_loop(
         Some(id) => scan_pick_id(&adapter, target.kind, id).await?,
         None => scan_and_find(&adapter, target.kind).await?,
     };
-    p.connect().await?;
+    connect_retry(&p).await?;
     p.discover_services().await?;
     let _ = ev_tx.send(SessionEvent::Ready(read_config(&p).await));
 
