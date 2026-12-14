@@ -34,6 +34,9 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-latest
             artifact: vibeup-macos-arm64
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            artifact: vibeup-macos-x64
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             artifact: vibeup-windows-x64.exe
