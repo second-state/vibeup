@@ -158,7 +158,17 @@ async fn get_adapter() -> Result<Adapter> {
     Ok(adapter)
 }
 
-/// 一轮轮扫描收集:每轮 100ms × 20 轮,轮间重启扫描(节奏照抄 vibekeys_app)。
+const SCAN_POLLS: usize = if cfg!(windows) { 50 } else { 20 };
+
+pub(crate) async fn scan_devices(kind: DeviceKind) -> Result<Vec<FoundDevice>> {
+    let adapter = get_adapter().await?;
+    let (found, seen) = collect_scan(&adapter, kind, false).await?;
+    if found.is_empty() {
+        return Err(no_device_error(kind, &seen));
+    }
+    Ok(found)
+}
+
 /// 返回 (匹配 kind 的设备,按发现顺序去重; 出现过的其他设备名,报错用)。
 /// `stop_at_first` = 扫到第一台匹配就提前收工(CLI 直连);TUI 的设备列表要
 /// 列出全部候选,扫满整个广播窗口。
@@ -173,17 +183,12 @@ async fn collect_scan(
     // 送达,服务列表(btleplug 逐包 union)很快收齐,下面的 contains 判断
     // 就可靠了——它仍然保留:比名字更强的甄别(撞名/邻居家的同名设备不会
     // 误报进 found)。
-    let filter = ScanFilter::default();
     let mut seen: Vec<String> = Vec::new();
     let mut found: Vec<FoundDevice> = Vec::new();
-    adapter.start_scan(filter.clone()).await?;
-    for _ in 0..20 {
+    adapter.start_scan(ScanFilter::default()).await?;
+    for _ in 0..SCAN_POLLS {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let peripherals = adapter.peripherals().await?;
-        if peripherals.is_empty() {
-            continue;
-        }
-        adapter.stop_scan().await?;
         for p in &peripherals {
             let Ok(Some(props)) = p.properties().await else {
                 continue;
@@ -212,7 +217,6 @@ async fn collect_scan(
         if stop_at_first && !found.is_empty() {
             break;
         }
-        adapter.start_scan(filter.clone()).await?;
     }
     let _ = adapter.stop_scan().await;
     Ok((found, seen))
@@ -277,9 +281,8 @@ async fn scan_and_find(adapter: &Adapter, kind: DeviceKind) -> Result<Peripheral
 /// 重扫并精确定位之前选中的那台。和 `collect_scan` 同一套活性判断:
 /// 已连接或 rssi 有值才算,缓存幽灵不算。不带 service 过滤(同 collect_scan)。
 async fn scan_pick_id(adapter: &Adapter, kind: DeviceKind, id: &str) -> Result<Peripheral> {
-    let filter = ScanFilter::default();
-    adapter.start_scan(filter.clone()).await?;
-    for _ in 0..20 {
+    adapter.start_scan(ScanFilter::default()).await?;
+    for _ in 0..SCAN_POLLS {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let peripherals = adapter.peripherals().await?;
         for p in &peripherals {

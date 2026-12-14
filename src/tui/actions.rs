@@ -7,7 +7,6 @@ use crate::config_cmd;
 use crate::install;
 use crate::pkg::{self, PKGS, Pkg, SELF};
 use anyhow::{Result, bail};
-use btleplug::api::{Central as _, Manager as _, Peripheral as _};
 use ratatui_kit::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -81,95 +80,12 @@ pub fn spawn_pkg_job(
     PkgJob { done, rx, progress }
 }
 
-/// 阻塞执行一个设备动作(dispatch)。返回 (结果, 新配置)。
-fn no_device_error(kind: DeviceKind, seen: &[String]) -> anyhow::Error {
-    if seen.is_empty() {
-        anyhow::anyhow!(
-            "no {} in provisioning mode — put it there first ({})",
-            kind.name(),
-            match kind {
-                DeviceKind::VibeKeys => "boot into Keyboard mode, press ACCEPT to re-advertise",
-                DeviceKind::Watch => "Setting → Enable BLE",
-            }
-        )
-    } else {
-        anyhow::anyhow!(
-            "found other device(s) but no {}: {} — check the device and retry",
-            kind.name(),
-            seen.join(", ")
-        )
-    }
-}
-
-/// 扫描并列出全部匹配设备。只认真在广播/已连接的设备——BlueZ 会把连过一次的
-/// 设备永久缓存,关机的幽灵也在 peripherals() 列表里。活性规则:已连接(开机
-/// 自动重连)或 rssi 有值(正在广播),两者皆无即缓存幽灵。
-async fn collect_scan(
-    adapter: &btleplug::platform::Adapter,
-    kind: DeviceKind,
-) -> anyhow::Result<(Vec<FoundDevice>, Vec<String>)> {
-    let mut filter = btleplug::api::ScanFilter::default();
-    filter.services.push(ble::SERVICE_ID);
-    let mut seen: Vec<String> = Vec::new();
-    let mut found: Vec<FoundDevice> = Vec::new();
-    adapter.start_scan(filter.clone()).await?;
-    for _ in 0..20 {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let peripherals = adapter.peripherals().await?;
-        if peripherals.is_empty() {
-            continue;
-        }
-        let _ = adapter.stop_scan().await;
-        for p in &peripherals {
-            let connected = p.is_connected().await.unwrap_or(false);
-            let rssi = p.properties().await.ok().flatten().and_then(|pr| pr.rssi);
-            if !connected && rssi.is_none() {
-                continue;
-            }
-            let Ok(Some(props)) = p.properties().await else {
-                continue;
-            };
-            if !props.services.contains(&ble::SERVICE_ID) {
-                continue;
-            }
-            let name = props.local_name.clone().unwrap_or_default();
-            if name.starts_with(kind.name_prefix()) {
-                let id = p.id().to_string();
-                if !found.iter().any(|f| f.id == id) {
-                    found.push(FoundDevice { name, id });
-                }
-            } else if !name.is_empty() && !seen.contains(&name) {
-                seen.push(name);
-            }
-        }
-        if !found.is_empty() {
-            break;
-        }
-        adapter.start_scan(filter.clone()).await?;
-    }
-    let _ = adapter.stop_scan().await;
-    Ok((found, seen))
-}
-
 /// 后台线程体:真实扫描(自带 runtime)。
 pub(crate) fn scan_devices_thread(kind: DeviceKind) -> anyhow::Result<Vec<FoundDevice>> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    rt.block_on(async {
-        let manager = btleplug::platform::Manager::new().await?;
-        let adapter = manager
-            .adapters()
-            .await?
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("No Bluetooth adapter"))?;
-        let (found, seen) = collect_scan(&adapter, kind).await?;
-        if found.is_empty() {
-            return Err(no_device_error(kind, &seen));
-        }
-        Ok(found)
-    })
+    rt.block_on(ble::scan_devices(kind))
 }
 
 fn describe<T>(res: &Result<T>, dry_run: bool) -> String {
